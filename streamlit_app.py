@@ -9,10 +9,10 @@ from PIL import Image, ImageOps
 
 st.set_page_config(page_title="Local Ad Studio", page_icon="🛍️", layout="wide")
 
-try:  # secrets -> env before importing the core
-    for k in ("GEMINI_API_KEY", "GEMINI_MODEL"):
-        if k in st.secrets and not os.environ.get(k):
-            os.environ[k] = str(st.secrets[k])
+try:  # secrets -> env before importing the core (GEMINI_API_KEY, GEMINI_API_KEY_2, ..., GEMINI_MODEL)
+    for k in st.secrets:
+        if str(k).startswith("GEMINI_"):
+            os.environ[str(k)] = str(st.secrets[k])
 except Exception:
     pass
 

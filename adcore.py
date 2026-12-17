@@ -10,8 +10,16 @@ class AdError(Exception):
     pass
 
 
+def api_keys():
+    """GEMINI_API_KEY plus any GEMINI_API_KEY_2, _3 ... (teammates' keys) in Secrets."""
+    names = sorted(k for k in os.environ if re.fullmatch(r"GEMINI_API_KEY(_\d+)?", k))
+    names.sort(key=lambda k: int(k.rsplit("_", 1)[1]) if k[-1].isdigit() else 1)
+    return [v for v in (os.environ[k].strip() for k in names) if v]
+
+
 def api_key():
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+    ks = api_keys()
+    return ks[0] if ks else ""
 FONT_DIR = pathlib.Path(os.environ.get("FONT_DIR", "/tmp/adfonts"))
 LOG_PATH = pathlib.Path(os.environ.get("LOG_PATH", "/tmp/ad_studio_log.csv"))
 OUT_DIR = pathlib.Path("/tmp/ad_out"); OUT_DIR.mkdir(exist_ok=True, parents=True)
@@ -87,23 +95,23 @@ def pick_models():
     except Exception:
         pass
 
-    def score(n):
+    def score(n):  # short ad copy: fast Flash-Lite first, stable before preview, newest first
         v = re.findall(r"(\d+(?:\.\d+)?)", n)
         ver = float(v[0]) if v else 0
-        return (("preview" not in n), ("lite" not in n), ver)
+        return (("lite" in n), ("preview" not in n), ver)
 
     names = sorted(set(names), key=score, reverse=True)
-    fallback = ["gemini-flash-latest", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-                "gemini-flash-lite-latest", "gemini-3-flash", "gemini-2.5-flash"]
-    out = ([forced] if forced else []) + names[:5] + [f for f in fallback if f not in names]
+    fallback = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3.5-flash"]
+    out = ([forced] if forced else []) + names[:6] + [f for f in fallback if f not in names]
     return list(dict.fromkeys(out))
 
 
 def safe(msg):
     """Never show the API key in an error."""
-    k = api_key()
     msg = re.sub(r"key=[^&\s)]+", "key=***", str(msg))
-    return msg.replace(k, "***") if k else msg
+    for k in api_keys():
+        msg = msg.replace(k, "***")
+    return msg
 
 
 PROMPT = """You write short, ready-to-post advertising copy for a small local shop in India. Look at the attached product photo.
@@ -124,24 +132,52 @@ Return only JSON: {{"head":"","head_local":"","sub":"","sub_local":"","badge":""
 
 
 def call_gemini(prompt, img):
-    buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=85)
+    small = img.convert("RGB"); small.thumbnail((768, 768))
+    buf = io.BytesIO(); small.save(buf, "JPEG", quality=82)
     body = {"contents": [{"role": "user", "parts": [
         {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}},
         {"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}
-    tried = []
-    for model in pick_models():
+    keys = api_keys()
+    for ki, key in enumerate(keys):
         try:
+            return _call_with_key(body, key)
+        except AdError as e:
+            if ki < len(keys) - 1 and ("quota" in str(e).lower() or "rejected" in str(e).lower()):
+                continue  # this key is used up or invalid: try the next teammate's key
+            raise
+    raise AdError("No GEMINI_API_KEY found in Secrets.")
+
+
+def _thinking(model):
+    if re.search(r"gemini-2\.", model):
+        return {"thinkingBudget": 0}
+    return {"thinkingLevel": "low"}
+
+
+def _call_with_key(body, key):
+    tried = []
+    t_start = time.time()
+    for model in pick_models():
+        if time.time() - t_start > 100:
+            tried.append("stopped after 100 s"); break
+        try:
+            b = json.loads(json.dumps(body)); b["generationConfig"]["thinkingConfig"] = _thinking(model)
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": api_key()}, json=body, timeout=75)
+                              headers={"x-goog-api-key": key}, json=b, timeout=25)
+            if r.status_code == 400 and "think" in r.text.lower():  # model does not accept this setting
+                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                  headers={"x-goog-api-key": key}, json=body, timeout=25)
             if r.status_code == 404:
                 tried.append(f"{model}: not available"); continue
             if r.status_code in (401, 403):
                 try: m = r.json().get("error", {}).get("message", "")
                 except Exception: m = r.text[:200]
-                raise AdError("Google rejected the API key: " + safe(m)[:300] + " Check GEMINI_API_KEY in Secrets.")
+                raise AdError(f"Google rejected API key no. {api_keys().index(key) + 1}: " + safe(m)[:300] + " Check GEMINI_API_KEY in Secrets.")
             if r.status_code == 429:
                 tried.append(f"{model}: quota busy"); continue
+            if r.status_code in (500, 503):
+                tried.append(f"{model}: busy right now"); continue
             if r.status_code >= 400:
                 try: m = r.json().get("error", {}).get("message", "")
                 except Exception: m = r.text[:200]
@@ -154,11 +190,12 @@ def call_gemini(prompt, img):
         except AdError:
             raise
         except Exception as e:  # try next model
-            tried.append(f"{model}: {safe(e)[:120]}")
+            msg = "too slow, skipped" if "timed out" in str(e).lower() else safe(e)[:120]
+            tried.append(f"{model}: {msg}")
     if tried and all("quota busy" in t for t in tried):
-        raise AdError("The free AI quota is busy. Wait a minute and press Make my ad again.")
+        raise AdError("The free AI quota is used up or busy for every key. Wait a minute, or add a teammate's key as GEMINI_API_KEY_2 in Secrets.")
     raise AdError("AI writer failed. Models tried: " + "; ".join(tried) +
-                  ". Fix: open aistudio.google.com, note a Flash model name you can use, and add GEMINI_MODEL = \"that-name\" in Secrets.")
+                  ". Google's free models may be overloaded: wait a minute and press Make my ad again. If it keeps failing, add GEMINI_MODEL = \"a Flash-Lite model name from AI Studio\" in Secrets.")
 
 
 # ---------------------------------------------------------------- drawing
@@ -305,10 +342,10 @@ def draw_ad(size_key, layout, txt, ad, f, upto=9):
         if upto >= 2:
             badge(P, y - W * .08)
             y = text_block(d, head, P, y, W - 2 * P, 2, W * .085, W * .05, 800, (255, 255, 255), loc)
-            if headL: y = text_block(d, headL, P, y + 4, W - 2 * P, 2, W * .055, W * .036, 700, c2, loc)
+            if headL: y = text_block(d, headL, P, y + 4, W - 2 * P, 1, W * .055, W * .03, 700, c2, loc)
         if upto >= 3:
-            if sub: y = text_block(d, sub, P, y + 10, W - 2 * P, 2, W * .036, W * .028, 500, (238, 238, 238), loc)
-            if subL: text_block(d, subL, P, y + 4, W - 2 * P, 2, W * .032, W * .026, 500, (221, 221, 221), loc)
+            if sub: y = text_block(d, sub, P, y + 10, W - 2 * P, 1, W * .036, W * .026, 500, (238, 238, 238), loc)
+            if subL and y < H - footH - W * .07: text_block(d, subL, P, y + 4, W - 2 * P, 1, W * .032, W * .026, 500, (221, 221, 221), loc)
     elif layout == "Split":
         ph = int(H * (.5 if tall > 1.5 else .47 if tall > 1.1 else .42))
         d.rectangle([0, 0, W, ph], fill="white")
