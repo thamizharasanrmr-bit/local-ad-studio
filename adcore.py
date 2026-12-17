@@ -75,13 +75,13 @@ def pick_models():
     names = []
     try:
         r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
-                         params={"key": api_key(), "pageSize": 200}, timeout=30)
+                         headers={"x-goog-api-key": api_key()}, params={"pageSize": 1000}, timeout=30)
         r.raise_for_status()
         for m in r.json().get("models", []):
             n = m["name"].split("/", 1)[1]
             if "generateContent" not in m.get("supportedGenerationMethods", []):
                 continue
-            if "flash" not in n or any(b in n for b in ("image", "tts", "audio", "live", "embedding", "thinking", "exp")):
+            if "flash" not in n or any(b in n for b in ("image", "tts", "audio", "live", "embedding", "thinking", "exp", "robotics", "computer")):
                 continue
             names.append(n)
     except Exception:
@@ -93,8 +93,17 @@ def pick_models():
         return (("preview" not in n), ("lite" not in n), ver)
 
     names = sorted(set(names), key=score, reverse=True)
-    fallback = ["gemini-3-flash", "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]
-    return ([forced] if forced else []) + names[:4] + [f for f in fallback if f not in names]
+    fallback = ["gemini-flash-latest", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                "gemini-flash-lite-latest", "gemini-3-flash", "gemini-2.5-flash"]
+    out = ([forced] if forced else []) + names[:5] + [f for f in fallback if f not in names]
+    return list(dict.fromkeys(out))
+
+
+def safe(msg):
+    """Never show the API key in an error."""
+    k = api_key()
+    msg = re.sub(r"key=[^&\s)]+", "key=***", str(msg))
+    return msg.replace(k, "***") if k else msg
 
 
 PROMPT = """You write short, ready-to-post advertising copy for a small local shop in India. Look at the attached product photo.
@@ -120,16 +129,23 @@ def call_gemini(prompt, img):
         {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}},
         {"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}}
-    last = None
+    tried = []
     for model in pick_models():
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              params={"key": api_key()}, json=body, timeout=90)
-            if r.status_code in (404, 400) and "not found" in r.text.lower():
-                last = f"{model}: not available"; continue
+                              headers={"x-goog-api-key": api_key()}, json=body, timeout=75)
+            if r.status_code == 404:
+                tried.append(f"{model}: not available"); continue
+            if r.status_code in (401, 403):
+                try: m = r.json().get("error", {}).get("message", "")
+                except Exception: m = r.text[:200]
+                raise AdError("Google rejected the API key: " + safe(m)[:300] + " Check GEMINI_API_KEY in Secrets.")
             if r.status_code == 429:
-                raise AdError("The free AI quota is busy. Wait a minute and press Make my ad again.")
-            r.raise_for_status()
+                tried.append(f"{model}: quota busy"); continue
+            if r.status_code >= 400:
+                try: m = r.json().get("error", {}).get("message", "")
+                except Exception: m = r.text[:200]
+                tried.append(f"{model}: {r.status_code} {safe(m)[:120]}"); continue
             j = r.json()
             text = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"])
             text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
@@ -138,8 +154,11 @@ def call_gemini(prompt, img):
         except AdError:
             raise
         except Exception as e:  # try next model
-            last = f"{model}: {e}"
-    raise AdError(f"AI writer failed ({last}). Check the GEMINI_API_KEY secret.")
+            tried.append(f"{model}: {safe(e)[:120]}")
+    if tried and all("quota busy" in t for t in tried):
+        raise AdError("The free AI quota is busy. Wait a minute and press Make my ad again.")
+    raise AdError("AI writer failed. Models tried: " + "; ".join(tried) +
+                  ". Fix: open aistudio.google.com, note a Flash model name you can use, and add GEMINI_MODEL = \"that-name\" in Secrets.")
 
 
 # ---------------------------------------------------------------- drawing
